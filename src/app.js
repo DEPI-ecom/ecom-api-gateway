@@ -1,41 +1,46 @@
-import express from "express";
-import cors from "cors";
-import helmet from "helmet";
-import rateLimit from "express-rate-limit";
-import pinoHttp from "pino-http";
-import { env } from "./config/env.js";
-import { logger } from "./config/logger.js";
-import { requestIdMiddleware } from "./middleware/request-id.middleware.js";
-import { metricsMiddleware, register } from "./middleware/metrics.middleware.js";
-import proxyRoutes from "./routes/proxy.routes.js";
-import { errorHandler, notFoundHandler } from "./middleware/error.middleware.js";
-export const app = express();
-app.disable("x-powered-by");
-app.set("trust proxy", 1);
-app.use(requestIdMiddleware);
-app.use(pinoHttp({ logger, genReqId: (req) => req.id, customProps: (req) => ({ requestId: req.id }), autoLogging: { ignore: (req) => req.url === "/health" || req.url === "/metrics" } }));
-app.use(helmet());
-app.use(cors({
-  origin: env.frontendOrigin.split(",").map((origin) => origin.trim()), credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Request-Id"],
-  exposedHeaders: ["X-Request-Id", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"]
-}));
-app.use(metricsMiddleware);
-const authLimiter = rateLimit({
-  windowMs: env.authRateLimitWindowMs, limit: env.authRateLimitMax,
-  standardHeaders: "draft-8", legacyHeaders: false,
-  handler: (req, res) => res.status(429).json({ error: {
-    code: "RATE_LIMIT_EXCEEDED", message: "Too many authentication attempts. Please try again later.", requestId: req.id
-  } })
+import express from 'express';
+import pino from 'pino';
+import client from 'prom-client';
+import { ROUTES } from './config/services.js';
+import { requestId } from './middleware/request-id.middleware.js';
+import { corsMiddleware } from './middleware/cors.middleware.js';
+import { notFound, errorHandler } from './middleware/error.middleware.js';
+import proxyRoutes from './routes/proxy.routes.js';
+
+export const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+const register = new client.Registry();
+client.collectDefaultMetrics({ register });
+const httpRequests = new client.Counter({
+  name: 'http_requests_total', help: 'Total HTTP requests',
+  labelNames: ['method', 'route', 'status']
 });
-app.get("/health", (req, res) => res.status(200).json({ status: "ok", service: "ecom-api-gateway" }));
-app.get("/metrics", async (req, res, next) => {
-  try { res.set("Content-Type", register.contentType); res.end(await register.metrics()); }
-  catch (error) { next(error); }
+register.registerMetric(httpRequests);
+
+// Low-cardinality route label (never the raw path, which contains IDs).
+const knownRoutes = ['/health', '/metrics', ...ROUTES.map((r) => `/api${r.prefix}`)];
+const routeLabel = (path) => knownRoutes.find((p) => path === p || path.startsWith(`${p}/`)) ?? 'other';
+
+const app = express();
+app.disable('x-powered-by');
+app.use(requestId(logger));
+app.use((req, res, next) => {
+  const started = process.hrtime.bigint();
+  res.on('finish', () => {
+    const route = routeLabel(req.originalUrl.split('?')[0]);
+    httpRequests.inc({ method: req.method, route, status: String(res.statusCode) });
+    req.log.info({ method: req.method, route, status: res.statusCode, durationMs: Number(process.hrtime.bigint() - started) / 1e6 }, 'HTTP request');
+  });
+  next();
 });
-app.use("/api/auth/login", authLimiter);
-app.use("/api/auth/register", authLimiter);
-app.use(proxyRoutes);
-app.use(notFoundHandler);
+app.use(corsMiddleware);
+
+app.get('/health', (req, res) => res.json({ status: 'ok', service: 'ecom-api-gateway' }));
+app.get('/metrics', async (req, res) => {
+  res.setHeader('Content-Type', register.contentType);
+  res.end(await register.metrics());
+});
+app.use('/api', proxyRoutes);
+app.use(notFound);
 app.use(errorHandler);
+
+export default app;

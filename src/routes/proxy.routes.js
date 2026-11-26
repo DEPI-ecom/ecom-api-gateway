@@ -1,40 +1,28 @@
-import { Router } from "express";
-import { createProxyMiddleware } from "http-proxy-middleware";
-import { env } from "../config/env.js";
+import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { env } from '../config/env.js';
+import { ROUTES } from '../config/services.js';
+import { createServiceProxy } from '../utils/proxy.js';
+
 const router = Router();
-function serviceProxy({ target, upstreamPrefix, routeName }) {
-  return createProxyMiddleware({
-    target, changeOrigin: true, xfwd: true,
-    proxyTimeout: env.proxyTimeoutMs, timeout: env.proxyTimeoutMs,
-    pathRewrite: (path) => `${upstreamPrefix}${path === "/" ? "" : path}`,
-    on: {
-      proxyReq: (proxyReq, req) => proxyReq.setHeader("x-request-id", req.id),
-      error: (error, req, res) => {
-        req.log?.error({ err: error, route: routeName }, "Upstream service unavailable");
-        if (res.headersSent || res.destroyed) return;
-        res.writeHead(503, { "content-type": "application/json", "x-request-id": req.id });
-        res.end(JSON.stringify({ error: {
-          code: "DEPENDENCY_UNAVAILABLE", message: "The requested service is temporarily unavailable.", requestId: req.id
-        } }));
-      }
-    }
-  });
+
+// Same counter for login and register, per client IP.
+const authLimiter = rateLimit({
+  windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+  limit: env.AUTH_RATE_LIMIT_MAX,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    res.status(429).json({
+      error: { code: 'RATE_LIMITED', message: 'Too many attempts. Please try again later.', requestId: req.id }
+    });
+  }
+});
+router.post(['/auth/login', '/auth/register'], authLimiter);
+
+// Do not add express.json() before these: the proxy must stream the raw request body.
+for (const { prefix, service, target } of ROUTES) {
+  router.use(prefix, createServiceProxy(service, target));
 }
-const routes = [
-  { prefix: "/auth", upstream: "/auth", target: env.userServiceUrl, name: "user" },
-  { prefix: "/users", upstream: "/users", target: env.userServiceUrl, name: "user" },
-  { prefix: "/products", upstream: "/products", target: env.catalogServiceUrl, name: "catalog" },
-  { prefix: "/categories", upstream: "/categories", target: env.catalogServiceUrl, name: "catalog" },
-  { prefix: "/search", upstream: "/search", target: env.searchServiceUrl, name: "search" },
-  { prefix: "/cart", upstream: "/cart", target: env.cartServiceUrl, name: "cart" },
-  { prefix: "/orders", upstream: "/orders", target: env.orderServiceUrl, name: "order" }
-];
-for (const route of routes) {
-  const proxy = serviceProxy({ target: route.target, upstreamPrefix: route.upstream, routeName: route.name });
-  router.use(`/api${route.prefix}`, (req, res, next) => {
-    req.gatewayRoute = `/api${route.prefix}`;
-    proxy(req, res, next);
-  });
-}
-// Payment's documented /internal/payments/mock endpoint is private and is not exposed here.
+
 export default router;
