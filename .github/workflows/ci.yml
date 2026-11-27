@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+      JWT_SECRET: ci-only-secret-for-github-actions-tests-0123456789
+      USER_SERVICE_URL: http://localhost:3001
+      CATALOG_SERVICE_URL: http://localhost:3002
+      SEARCH_SERVICE_URL: http://localhost:3003
+      CART_SERVICE_URL: http://localhost:3004
+      ORDER_SERVICE_URL: http://localhost:3005
+      CORS_ORIGIN: http://localhost:5173
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - run: npm test
+      - name: Build image
+        if: hashFiles('Dockerfile') != ''
+        run: docker build -t ecom-api-gateway:ci .
